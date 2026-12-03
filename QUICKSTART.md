@@ -1,261 +1,102 @@
 # ⚡ Quick Start Guide — Sushi Tickets
 
-Get your Discord ticket system running in under 15 minutes.
+This guide starts the Go API, Discord bot, and Next.js dashboard on your development machine. See the [architecture guide](./ARCHITECTURE.md#production-deployment) for the live deployment.
 
-## 🎯 Prerequisites Checklist
+## Prerequisites
 
-- [ ] **Go 1.25+** — [Download](https://go.dev/dl/)
-- [ ] **Node.js 20+** — [Download](https://nodejs.org/)
-- [ ] **sqlc** — `go install github.com/sqlc-dev/sqlc/cmd/sqlc@latest`
-- [ ] **PostgreSQL** — [Neon](https://neon.tech/) (free serverless tier) recommended
-- [ ] **Azure Storage** account — [Azure Portal](https://portal.azure.com/)
-- [ ] **Discord bot** created — [Discord Developer Portal](https://discord.com/developers/applications)
-- [ ] **Git** — [Download](https://git-scm.com/)
-
----
-
-## 📋 Step-by-Step Setup
-
-### Step 1: Clone (30 seconds)
+- Git, Go 1.25.5 or later, and Node.js 20.9 or later.
+- A running PostgreSQL instance, a database, and a role that can create and modify the application's tables in that database.
+- A Discord application with a bot, plus a Discord server you can use for testing.
 
 ```bash
 git clone https://github.com/Sush1sui/sushi-tickets.git
 cd sushi-tickets
 ```
 
----
+## Configure the Discord Application
 
-### Step 2: Create Discord Application (3 minutes)
+1. Open the [Discord Developer Portal](https://discord.com/developers/applications), create an application, and copy its client ID and client secret.
+2. In the application's **Bot** settings, copy the bot token and enable **Presence**, **Server Members**, and **Message Content** privileged gateway intents.
+3. In the application's OAuth2 settings, register `http://localhost:8080/api/auth/callback` as a redirect URL.
+4. Invite the bot to your test server with the `bot` and `applications.commands` scopes. Give it access to the panel and transcript log channels and the ticket category. It needs permissions for the operations you enable, such as viewing channels, sending messages, embedding links, reading message history, and creating and deleting ticket channels.
 
-1. Go to [Discord Developer Portal](https://discord.com/developers/applications)
-2. **New Application** → enter name → Create
-3. **Bot** tab:
-   - Add Bot
-   - Enable all three **Privileged Gateway Intents**:
-     - ✅ Presence Intent
-     - ✅ Server Members Intent
-     - ✅ Message Content Intent
-   - Reset Token → copy it
-4. **OAuth2** tab:
-   - Copy **Client ID** and **Client Secret**
-   - Add Redirect URL: `http://localhost:8080/api/auth/callback`
-5. **OAuth2 → URL Generator**:
-   - Scopes: `bot`, `applications.commands`
-   - Bot Permissions: Manage Channels, Send Messages, Manage Messages, Embed Links, Attach Files, Read Message History, Add Reactions
-   - Copy invite URL → invite bot to your server
+## Prepare PostgreSQL
 
----
+If you already have a development database and role, use their connection details. For a fresh local database, connect to PostgreSQL as an administrator and run the following SQL. Replace the example password with your own.
 
-### Step 3: Set Up PostgreSQL (2 minutes)
-
-**Recommended: [Neon](https://neon.tech/) (free)**
-
-1. Sign up and create a project
-2. Copy the connection string (e.g. `postgresql://user:pass@host/dbname?sslmode=require`)
-3. Run the schema migrations (files in `bot_v2/sql/`):
-
-```bash
-# Using psql
-psql "your-connection-string" -f bot_v2/sql/schema.sql
-# (repeat for any additional migration files)
+```sql
+CREATE ROLE sushi_user LOGIN PASSWORD 'your_password';
+CREATE DATABASE sushi_tickets OWNER sushi_user;
 ```
 
----
+## Configure the Backend
 
-### Step 4: Set Up Azure Blob Storage (2 minutes)
+Create `bot_v2/.env` with these local development settings. Replace the example credentials and transcript path with your own. Use the same hostname throughout the local OAuth and frontend setup.
 
-1. Go to [Azure Portal](https://portal.azure.com/) → Create a Storage Account
-2. Inside the storage account: create a **Container** named `transcripts` (or your preferred name)
-3. Go to **Access keys** → copy the **Connection string**
-
----
-
-### Step 5: Configure Bot Environment (1 minute)
-
-```bash
-cp bot_v2/.env.example bot_v2/.env
-```
-
-Edit `bot_v2/.env`:
-
-```env
+```dotenv
 PORT=8080
-DATABASE_URL=postgresql://user:password@host/dbname?sslmode=require
-AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=https;AccountName=...
-AZURE_STORAGE_CONTAINER=transcripts
-BOT_TOKEN=your_bot_token_here
-DISCORD_CLIENT_ID=your_client_id_here
-DISCORD_CLIENT_SECRET=your_client_secret_here
+DATABASE_URL=postgresql://sushi_user:your_password@localhost:5432/sushi_tickets?sslmode=disable
+BOT_TOKEN=your_discord_bot_token
+DISCORD_CLIENT_ID=your_discord_client_id
+DISCORD_CLIENT_SECRET=your_discord_client_secret
 DISCORD_REDIRECT_URL=http://localhost:8080/api/auth/callback
 CLIENT_ORIGIN=http://localhost:3000
-TRUSTED_PROXIES=127.0.0.1,::1
 COOKIE_SECURE=false
-ACCESS_TOKEN_KEY=your_32_byte_base64_key_here
+ACCESS_TOKEN_KEY=your_base64_key
+TRANSCRIPT_DIR=/absolute/path/to/sushi-transcripts
 ```
 
-**Generate `ACCESS_TOKEN_KEY`**:
+The sample connection uses loopback PostgreSQL without TLS. Use the connection settings appropriate for your database. `ACCESS_TOKEN_KEY` must be a base64-encoded 32-byte value. One way to generate it is `openssl rand -base64 32`. Keep backend credentials out of Git.
 
-```bash
-openssl rand -base64 32
-```
+`TRANSCRIPT_DIR` must be writable by the process. Choose a directory outside the repository for ticket data. On Windows, an absolute path can use forward slashes, such as `C:/sushi-data/transcripts`. If omitted, the backend uses `/var/lib/sushi-tickets-transcripts`.
 
----
+| Optional setting | Default and behavior |
+|---|---|
+| `PORT` | `8080` |
+| `TRANSCRIPT_DIR` | `/var/lib/sushi-tickets-transcripts` |
+| `COOKIE_SECURE` | `false` for HTTP development. Use `true` for the cross-site HTTPS deployment. |
+| `TRUSTED_PROXIES` | `127.0.0.1,::1`. Accepts comma-separated immediate peer IP addresses. |
+| `PG_MAX_CONNS` | `4` |
+| `PG_MIN_CONNS` | `0` |
+| `PG_MAX_CONN_IDLE` | `5m` |
+| `PG_MAX_CONN_LIFETIME` | `30m` |
+| `PG_HEALTHCHECK_PERIOD` | `1m` |
 
-### Step 6: Configure Dashboard Environment (30 seconds)
+## Configure the Dashboard
 
-```bash
-cp client/.env.example client/.env
-```
+Create `client/.env.local` with the local API URL and the same Discord application ID. See the [dashboard README](./client/README.md#environment-variables) for optional settings.
 
-Edit `client/.env`:
-
-```env
+```dotenv
 NEXT_PUBLIC_API_BASE=http://localhost:8080
-NEXT_PUBLIC_DISCORD_CLIENT_ID=your_client_id_here
+NEXT_PUBLIC_DISCORD_CLIENT_ID=your_discord_client_id
 ```
 
----
+## Start the Application
 
-### Step 7: Install Dependencies (2 minutes)
-
-**Bot**:
+From the repository root, open a terminal for the API and bot. The migration command also reads `bot_v2/.env`, so configure it first.
 
 ```bash
 cd bot_v2
-go mod download
+go run ./cmd/migrate
+go run ./cmd/api
 ```
 
-**Dashboard**:
+In another terminal at the repository root, install and start the dashboard.
 
 ```bash
 cd client
-npm install
-```
-
----
-
-### Step 8: Start the Application (1 minute)
-
-**Terminal 1 — Bot & API**:
-
-```bash
-cd bot_v2
-go run ./cmd/
-```
-
-✅ Look for:
-```
-Bot is up!
-Finesse API on port 8080
-```
-
-**Terminal 2 — Dashboard**:
-
-```bash
-cd client
+npm ci
 npm run dev
 ```
 
-✅ Look for: `Ready in X.Xs`
+Open [the local dashboard](http://localhost:3000/) and log in with Discord. Open the server chooser, select your test server, and create a panel. Use **Send Panel** to publish it to Discord, then try opening a ticket using its button.
 
----
+## Troubleshooting
 
-### Step 9: First Login & Panel Setup (2 minutes)
-
-1. Open **http://localhost:3000**
-2. Click **Login with Discord**
-3. Authorize → redirected to dashboard
-4. Select your server
-5. Go to **Panels** → **Create Panel**
-6. Configure it, click **Send Panel**
-7. Test the button in Discord 🎉
-
----
-
-## 🎊 You're Live!
-
-### What's next?
-
-- **Multi-Panels**: Dropdown menus combining multiple ticket types
-- **Server Config**: Max tickets per user, auto-close, ticket naming
-- **Staff Roles**: Configure who can manage tickets
-- **Transcripts**: Browse full ticket conversation history
-
----
-
-## 🐛 Troubleshooting
-
-### Bot won't start
-
-```bash
-cd bot_v2
-go run ./cmd/
-```
-
-Common causes:
-
-- ❌ Missing `bot_v2/.env` → copy from `.env.example`
-- ❌ `DATABASE_URL` wrong → test with `psql "your-url"`
-- ❌ Invalid `BOT_TOKEN` → reset token in Discord portal
-- ❌ `ACCESS_TOKEN_KEY` not base64 → regenerate with `openssl rand -base64 32`
-
-### Dashboard won't start
-
-```bash
-cd client
-rm -rf .next node_modules
-npm install
-npm run dev
-```
-
-Common causes:
-
-- ❌ Missing `client/.env` → copy from `.env.example`
-- ❌ Port 3000 in use → stop other processes
-
-### Can't log in
-
-- ✅ `DISCORD_REDIRECT_URL` in bot `.env` matches redirect URL in Discord portal
-- ✅ `DISCORD_CLIENT_ID` and `DISCORD_CLIENT_SECRET` are correct
-- ✅ Bot API is running on port 8080
-- ✅ `CLIENT_ORIGIN=http://localhost:3000` set in bot `.env`
-
-### Panels not appearing in Discord
-
-- ✅ Bot is online in your server
-- ✅ Bot has Send Messages + Embed Links in the target channel
-- ✅ Ticket category exists and bot has Manage Channels there
-
-### Database errors
-
-- ✅ `DATABASE_URL` is correct and URL-encoded
-- ✅ Schema migrations have been run
-- ✅ Network access allowed from your IP (Neon → Project Settings → IP Allow)
-
-### Transcript not saving
-
-- ✅ `AZURE_STORAGE_CONNECTION_STRING` is correct
-- ✅ `AZURE_STORAGE_CONTAINER` matches the container name in Azure
-
----
-
-## 🚀 Production Deployment
-
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full production setup (Azure VM + Caddy + systemd).
-
-Key differences from dev:
-
-| Setting | Dev | Production |
-|---------|-----|-----------|
-| `DISCORD_REDIRECT_URL` | `http://localhost:8080/api/auth/callback` | `https://yourdomain.com/api/auth/callback` |
-| `CLIENT_ORIGIN` | `http://localhost:3000` | `https://yourdomain.com` |
-| `COOKIE_SECURE` | `false` | `true` |
-| `TRUSTED_PROXIES` | `127.0.0.1,::1` | Caddy server IP |
-
----
-
-<div align="center">
-
-**🎉 Ticket system is live!**
-
-</div>
+- **Backend fails to start** — Check that the required environment variables are set, the transcript directory is writable, the bot token is valid, and the application's privileged intents are enabled.
+- **Database operations fail** — Check the PostgreSQL connection and permissions, then run `go run ./cmd/migrate` from `bot_v2/` to apply pending migrations.
+- **Login or session requests fail** — Match `DISCORD_REDIRECT_URL` to the Discord registration and `CLIENT_ORIGIN` to the frontend origin, including scheme and port. Use the same development hostname on both sides.
+- **A server is missing from the dashboard** — Confirm the bot has joined it and that your account has guild management permissions or access through configured staff membership or roles.
+- **A panel or ticket fails in Discord** — Check that the destination channel or category exists and that the bot has the relevant permissions there.
+- **A transcript is missing** — Set a transcript log channel in the server settings, verify write access to `TRANSCRIPT_DIR`, and check backend logs for capture or finalization errors.
+- **The health route responds but a feature fails** — `/health` reports HTTP liveness. Check PostgreSQL and the Discord session independently.

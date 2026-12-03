@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- Per-panel opening windows with early closing and reopening.
+- Configurable question styles, placeholders, and modal titles.
+
+### Changed
+
+- The production dashboard runs on Vercel. The Go API and Discord bot run on the home server alongside PostgreSQL, with HTTPS API access through Tailscale Funnel.
+- Transcript storage moved from Azure Blob Storage to the backend filesystem. PostgreSQL keeps transcript metadata and storage keys.
+- Ticket opening now uses a bounded in-process queue. Transcript capture uses disk spools and can report incomplete history after capture gaps.
+- A self-hosted GitHub Actions runner builds and deploys the systemd-managed Go backend.
+
+---
+
 ## [2.0.0] — 2026-06-15
 
 ### Changed

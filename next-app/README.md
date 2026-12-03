@@ -1,106 +1,22 @@
-# 🎉 Express → Next.js Migration Complete!
+# Finesse Tickets Transition Notice (`next-app/`)
 
-## ✅ What's Been Implemented
+This standalone Next.js app shows the old Finesse Tickets migration notice. The page displays a link to Sushi Tickets when `NEXT_PUBLIC_REDIRECT_URL` is set. Visitors follow the link manually.
 
-### 1. **Database & Models**
+The active Sushi Tickets dashboard lives in [`client/`](../client/) and is deployed at [sushi-tickets.vercel.app](https://sushi-tickets.vercel.app/).
 
-- ✅ MongoDB connection with connection pooling (`lib/db.ts`)
-- ✅ User model with Discord auth fields (`models/User.ts`)
-- ✅ Server model with ticket configuration (`models/Server.ts`)
-- ✅ Panel model for ticket panels (`models/Panel.ts`)
+## Run the Notice Locally
 
-### 2. **Authentication**
+Create `next-app/.env.local` with the destination URL.
 
-- ✅ NextAuth v5 with Discord OAuth (`lib/auth.ts`)
-- ✅ Automatic token encryption for security
-- ✅ Session management with JWT strategy
-- ✅ Auth context for client components (`context/AuthContext.tsx`)
-- ✅ Protected API routes with middleware (`lib/middleware.ts`)
-
-### 3. **API Routes**
-
-- ✅ `/api/auth/[...nextauth]` - Discord OAuth flow
-- ✅ `/api/auth/me` - Get current user
-- ✅ `/api/dashboard/permitted-servers` - Fetch user's Discord servers
-
-### 4. **Security**
-
-- ✅ AES-256-GCM encryption for Discord tokens (`lib/encryption.ts`)
-- ✅ HttpOnly JWT sessions via NextAuth
-- ✅ API key protection for bot communication
-
-### 5. **UI Integration**
-
-- ✅ Updated Header with real auth (login/logout/avatar)
-- ✅ Updated Home page with real auth state
-- ✅ Theme support (dark/light mode)
-- ✅ Smooth animations with Framer Motion
-
----
-
-## 🚀 Getting Started
-
-### 1. Install Dependencies (Already Done)
-
-```bash
-npm install next-auth@beta mongoose @types/mongoose
+```dotenv
+NEXT_PUBLIC_REDIRECT_URL=https://sushi-tickets.vercel.app/
 ```
 
-### 2. Environment Variables
-
-Already configured in `.env.local` with your credentials
-
-### 3. Start Development Server
+From `next-app/`, install dependencies and start the development server.
 
 ```bash
-cd /d/VSC\ FILES/fns-tickets/next-app
+npm ci
 npm run dev
 ```
 
-Visit: http://localhost:3000
-
----
-
-## 📡 API Endpoints
-
-### Authentication
-
-```bash
-# Login with Discord
-GET /api/auth/signin/discord
-
-# Get current user
-GET /api/auth/me
-
-# Logout
-POST /api/auth/signout
-```
-
-### Dashboard
-
-```bash
-# Get permitted servers
-GET /api/dashboard/permitted-servers
-```
-
----
-
-## 🏗️ Architecture
-
-```
-Next.js App (Port 3000) → Go Bot Server (Port 3002) → MongoDB
-```
-
----
-
-## 🎉 Benefits
-
-1. **Single Codebase**: Frontend + Backend in one app
-2. **Type Safety**: Full TypeScript support
-3. **Better DX**: Hot reload for everything
-4. **Easy Deploy**: One-click Vercel deployment
-5. **Secure**: Built-in auth, encrypted tokens
-
----
-
-For detailed migration info, see `MIGRATION_PLAN.md`
+Open [the local page](http://localhost:3000/). This notice uses no API or database.
