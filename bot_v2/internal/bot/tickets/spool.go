@@ -16,9 +16,9 @@ import (
 	"github.com/bwmarrin/discordgo"
 )
 
-// The spool is an append-only local event log per ticket. It is the only
-// source used to rebuild transcripts and observed activity. It never claims
-// to know about events the gateway did not deliver.
+// The spool is an append-only local event log per ticket. It rebuilds
+// transcripts and records activity observed through the gateway. It never
+// claims to know about events the gateway did not deliver.
 type spoolHeader struct {
 	T            string `json:"t"`
 	Server       int64  `json:"server"`
@@ -41,6 +41,7 @@ type spoolAuthor struct {
 type spoolMessage struct {
 	ID          string                         `json:"id"`
 	Author      spoolAuthor                    `json:"author"`
+	WebhookID   string                         `json:"webhook_id,omitempty"`
 	Content     string                         `json:"content"`
 	Timestamp   int64                          `json:"ts"`
 	Edited      *int64                         `json:"edited,omitempty"`
@@ -305,28 +306,34 @@ func spoolScanMetadata(server int64, channel string) (spoolMetadata, error) {
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
-		line := scanner.Bytes()
-		var header spoolHeader
-		if err := json.Unmarshal(line, &header); err == nil && header.T == "h" {
-			meta.uncertain = header.Uncertain
-			meta.gap = header.Uncertain
-			if header.CaptureStart > 0 {
-				meta.captureStart = time.Unix(header.CaptureStart, 0)
-			}
-			continue
+		var ev struct {
+			T            string `json:"t"`
+			Uncertain    bool   `json:"uncertain"`
+			CaptureStart int64  `json:"capture_start"`
+			M            *struct {
+				Author struct {
+					ID  string `json:"id"`
+					Bot bool   `json:"bot"`
+				} `json:"author"`
+				WebhookID string `json:"webhook_id"`
+				Timestamp int64  `json:"ts"`
+			} `json:"m"`
 		}
-		var ev spoolEvent
-		if err := json.Unmarshal(line, &ev); err != nil {
+		if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
 			continue
 		}
 		switch ev.T {
+		case "h":
+			meta.uncertain = ev.Uncertain
+			meta.gap = ev.Uncertain
+			if ev.CaptureStart > 0 {
+				meta.captureStart = time.Unix(ev.CaptureStart, 0)
+			}
 		case "m":
-			if ev.M == nil {
+			if ev.M == nil || ev.M.Author.Bot || ev.M.Author.ID == "" || ev.M.WebhookID != "" {
 				continue
 			}
-			if ev.M.Author.Bot == false && ev.M.Author.ID != "" {
-				meta.responded = true
-			}
+			meta.responded = true
 			if ev.M.Timestamp > 0 {
 				ts := time.UnixMilli(ev.M.Timestamp)
 				if ts.After(meta.lastActivity) {
@@ -540,6 +547,7 @@ func spoolMessageFromDiscord(m *discordgo.Message, kind string) *spoolMessage {
 	}
 	out := &spoolMessage{
 		ID:          m.ID,
+		WebhookID:   m.WebhookID,
 		Content:     m.Content,
 		Timestamp:   m.Timestamp.UnixMilli(),
 		Embeds:      m.Embeds,

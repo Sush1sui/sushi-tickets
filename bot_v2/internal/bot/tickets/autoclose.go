@@ -16,9 +16,12 @@ import (
 )
 
 const (
-	autoCloseTick         = 2 * time.Second
-	autoCloseEvalEvery    = 30
-	autoCloseDeleteBudget = 20 * time.Second
+	autoCloseTick           = 2 * time.Second
+	autoCloseEvalEvery      = 30
+	autoCloseDeleteBudget   = 20 * time.Second
+	autoCloseHistoryBudget  = 2 * time.Second
+	autoCloseHistoryBatch   = 8
+	autoCloseHistoryBackoff = 5 * time.Minute
 )
 
 var nowFn = time.Now
@@ -31,25 +34,26 @@ type autoCloseSettings struct {
 }
 
 type ticketTracker struct {
-	guildID       int64
-	openerID      string
-	channelID     string
-	createdAt     time.Time
-	lastActivity  time.Time
-	responded     bool
-	responseKnown bool
-	observedSince time.Time
-	uncertain     bool
-	left          bool
-	closing       bool
-	capture       bool
-	createdHere   bool
-	transcriptID  int32
-	transcriptKey string
-	totalMessages int
-	totalAttach   int
-	totalEmbeds   int
-	cleanup       *cleanupMarker
+	guildID        int64
+	openerID       string
+	channelID      string
+	createdAt      time.Time
+	lastActivity   time.Time
+	responded      bool
+	responseKnown  bool
+	observedSince  time.Time
+	uncertain      bool
+	left           bool
+	closing        bool
+	capture        bool
+	createdHere    bool
+	transcriptID   int32
+	transcriptKey  string
+	totalMessages  int
+	totalAttach    int
+	totalEmbeds    int
+	cleanup        *cleanupMarker
+	historyRetryAt int64
 }
 
 var autoClose = struct {
@@ -279,11 +283,11 @@ func HydrateAutoCloseGuild(s *discordgo.Session, guildID string) {
 
 	now := nowFn()
 	for _, row := range rows {
-		hydrateTicket(s, serverID, row, capture, now)
+		hydrateTicket(s, serverID, row, capture, now, true)
 	}
 }
 
-func hydrateTicket(s *discordgo.Session, serverID int64, row db.ActiveTicketRow, capture bool, now time.Time) {
+func hydrateTicket(s *discordgo.Session, serverID int64, row db.ActiveTicketRow, capture bool, now time.Time, gatewayGap bool) {
 	channelID := row.ChannelID
 	created := time.Unix(row.CreatedAt, 0)
 
@@ -300,19 +304,18 @@ func hydrateTicket(s *discordgo.Session, serverID int64, row db.ActiveTicketRow,
 	autoClose.Lock()
 	tracker, exists := autoClose.trackers[channelID]
 	if exists {
+		if gatewayGap {
+			tracker.observedSince = now
+			tracker.responseKnown = tracker.responded
+		}
 		if tracker.closing {
 			autoClose.Unlock()
 			return
 		}
 		tracker.capture = tracker.capture || capture || meta.exists
-		tracker.observedSince = now
-		tracker.uncertain = true
-		if !tracker.responded {
-			tracker.responseKnown = false
-			tracker.responded = responded
-			if responded {
-				tracker.responseKnown = true
-			}
+		if responded {
+			tracker.responded = true
+			tracker.responseKnown = true
 		}
 		if meta.lastActivity.After(tracker.lastActivity) {
 			tracker.lastActivity = meta.lastActivity
@@ -332,15 +335,16 @@ func hydrateTicket(s *discordgo.Session, serverID int64, row db.ActiveTicketRow,
 		}
 		autoClose.trackers[channelID] = tracker
 	}
+	capture = tracker.capture
 	autoClose.Unlock()
 
-	if tracker.capture {
+	if capture {
 		if !meta.exists {
 			if err := spoolStart(serverID, channelID, tracker.openerID, row.CreatedAt, now.Unix(), true, "capture_resumed_after_restart"); err != nil {
 				log.Printf("auto_close spool_start channel=%s failed: %v", channelID, err)
 				return
 			}
-		} else {
+		} else if gatewayGap {
 			_ = spoolAppend(serverID, channelID, spoolEvent{T: "g", TS: now.Unix(), Reason: "gateway_restart"})
 		}
 	}
@@ -393,13 +397,21 @@ func RefreshGuildConfig(serverID int64) {
 	}
 	now := nowFn()
 	for _, row := range rows {
+		autoClose.Lock()
+		tracker := autoClose.trackers[row.ChannelID]
+		tracked := tracker != nil && (!capture || tracker.capture)
+		autoClose.Unlock()
+		if tracked {
+			continue
+		}
 		if capture && !wasCapture {
 			if err := spoolStart(serverID, row.ChannelID, row.UserID, row.CreatedAt, now.Unix(), true, "capture_started_after_ticket_creation"); err != nil {
 				log.Printf("auto_close spool_start channel=%s failed: %v", row.ChannelID, err)
 			}
 		}
-		hydrateTicket(session, serverID, row, capture, now)
+		hydrateTicket(session, serverID, row, capture, now, false)
 	}
+	wakeAutoClose()
 }
 
 func getTracker(channelID string) *ticketTracker {
@@ -559,9 +571,6 @@ func HandleGatewayResumed(s *discordgo.Session, _ *discordgo.Resumed) {
 	now := autoClose.readyAt
 	trackers := make([]*ticketTracker, 0, len(autoClose.trackers))
 	for _, tracker := range autoClose.trackers {
-		if tracker.closing {
-			continue
-		}
 		tracker.observedSince = now
 		tracker.uncertain = true
 		if !tracker.responded {
@@ -613,6 +622,48 @@ func dueReason(t *ticketTracker, cfg autoCloseSettings, now time.Time) string {
 	return ""
 }
 
+// A gap only needs checking when the ticket would be due without it.
+func needsInactivityHistory(t *ticketTracker, cfg autoCloseSettings, now time.Time) bool {
+	return cfg.inactivity > 0 && now.Unix() >= t.historyRetryAt && now.Sub(t.observedSince) < cfg.inactivity &&
+		now.Sub(t.lastActivity) >= cfg.inactivity && now.Sub(t.createdAt) >= cfg.inactivity
+}
+
+func latestHumanActivity(ctx context.Context, s *discordgo.Session, channelID string, cutoff time.Time) (time.Time, error) {
+	const pageSize = 25
+	before := ""
+	for {
+		messages, err := s.ChannelMessages(channelID, pageSize, before, "", "", discordgo.WithContext(ctx), discordgo.WithRestRetries(0), discordgo.WithRetryOnRatelimit(false))
+		if err != nil {
+			return time.Time{}, err
+		}
+		if len(messages) == 0 {
+			// Discord also returns an empty page when history is inaccessible.
+			s.State.RLock()
+			bot := s.State.User
+			s.State.RUnlock()
+			if bot != nil {
+				permissions, err := s.State.UserChannelPermissions(bot.ID, channelID)
+				if err == nil && permissions&discordgo.PermissionReadMessageHistory != 0 {
+					return time.Time{}, nil
+				}
+			}
+			return time.Time{}, errors.New("could not verify access to empty channel history")
+		}
+		for _, msg := range messages {
+			if !msg.Timestamp.After(cutoff) {
+				return time.Time{}, nil
+			}
+			if msg.Author != nil && !msg.Author.Bot && msg.WebhookID == "" {
+				return msg.Timestamp, nil
+			}
+		}
+		if len(messages) < pageSize {
+			return time.Time{}, nil
+		}
+		before = messages[len(messages)-1].ID
+	}
+}
+
 func evaluateAutoClose() {
 	retryDeletedTickets()
 	autoClose.Lock()
@@ -621,7 +672,9 @@ func evaluateAutoClose() {
 		return
 	}
 	now := nowFn()
-	candidates := make([]*ticketTracker, 0)
+	var candidates []*ticketTracker
+	var history [autoCloseHistoryBatch]*ticketTracker
+	historyCount := 0
 	for _, tracker := range autoClose.trackers {
 		if tracker.closing || tracker.cleanup != nil {
 			continue
@@ -632,6 +685,9 @@ func evaluateAutoClose() {
 		}
 		if dueReason(tracker, cfg, now) != "" {
 			candidates = append(candidates, tracker)
+		} else if historyCount < len(history) && needsInactivityHistory(tracker, cfg, now) {
+			history[historyCount] = tracker
+			historyCount++
 		}
 	}
 	autoClose.Unlock()
@@ -639,17 +695,64 @@ func evaluateAutoClose() {
 	for _, tracker := range candidates {
 		attemptAutoClose(tracker)
 	}
+	if historyCount == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), autoCloseHistoryBudget)
+	defer cancel()
+	verified := 0
+	for _, tracker := range history[:historyCount] {
+		if ctx.Err() != nil {
+			break
+		}
+		if verifyInactivityHistory(ctx, tracker) {
+			history[verified] = tracker
+			verified++
+		}
+	}
+	for _, tracker := range history[:verified] {
+		attemptAutoClose(tracker)
+	}
+}
+
+func verifyInactivityHistory(ctx context.Context, tracker *ticketTracker) bool {
+	autoClose.Lock()
+	cfg := autoClose.configs[tracker.guildID]
+	now := nowFn()
+	session := autoClose.session
+	if !canAttemptAutoCloseLocked(tracker) || !cfg.active || session == nil || !needsInactivityHistory(tracker, cfg, now) {
+		autoClose.Unlock()
+		return false
+	}
+	observedSince := tracker.observedSince
+	cutoff := now.Add(-cfg.inactivity)
+	autoClose.Unlock()
+
+	activity, err := latestHumanActivity(ctx, session, tracker.channelID, cutoff)
+	if err != nil {
+		log.Printf("auto_close history channel=%s failed: %v", tracker.channelID, err)
+	}
+	autoClose.Lock()
+	defer autoClose.Unlock()
+	if !canAttemptAutoCloseLocked(tracker) || tracker.observedSince != observedSince {
+		return false
+	}
+	if err != nil {
+		tracker.historyRetryAt = nowFn().Add(autoCloseHistoryBackoff).Unix()
+		return false
+	}
+	if activity.After(tracker.lastActivity) {
+		tracker.lastActivity = activity
+	}
+	tracker.observedSince = cutoff
+	tracker.historyRetryAt = 0
+	return dueReason(tracker, autoClose.configs[tracker.guildID], nowFn()) != ""
 }
 
 func attemptAutoClose(tracker *ticketTracker) {
 	autoClose.Lock()
-	if tracker.closing || tracker.cleanup != nil {
-		autoClose.Unlock()
-		return
-	}
-	cfg, ok := autoClose.configs[tracker.guildID]
-	ready := autoClose.ready && autoClose.hydrated
-	if !ok || !ready || !cfg.active || dueReason(tracker, cfg, nowFn()) == "" {
+	cfg := autoClose.configs[tracker.guildID]
+	if !canAttemptAutoCloseLocked(tracker) || dueReason(tracker, cfg, nowFn()) == "" {
 		autoClose.Unlock()
 		return
 	}
@@ -665,6 +768,10 @@ func attemptAutoClose(tracker *ticketTracker) {
 		tracker.closing = false
 		autoClose.Unlock()
 	}
+}
+
+func canAttemptAutoCloseLocked(tracker *ticketTracker) bool {
+	return autoClose.ready && autoClose.hydrated && autoClose.trackers[tracker.channelID] == tracker && !tracker.closing && tracker.cleanup == nil
 }
 
 func autoCloseID() string {

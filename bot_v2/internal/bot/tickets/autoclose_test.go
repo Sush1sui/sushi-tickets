@@ -185,6 +185,92 @@ func TestDueReasonUsesObservedWindowWhenUncertain(t *testing.T) {
 	}
 }
 
+func TestSettingsRefreshPreservesTrackedDeadline(t *testing.T) {
+	resetAutoCloseForTest(t)
+	storageClient = storage.NewClientAt(t.TempDir())
+	now := nowFn()
+	opened := now.Add(-8 * 24 * time.Hour)
+	TrackNewTicket(42, "opener", "ticket", opened, false)
+	hydrateTicket(nil, 42, db.ActiveTicketRow{UserID: "opener", ChannelID: "ticket", CreatedAt: opened.Unix()}, false, now, false)
+	tracker := getTracker("ticket")
+	cfg := autoCloseSettings{active: true, inactivity: 7 * 24 * time.Hour}
+	if reason := dueReason(tracker, cfg, now); reason != "inactivity" {
+		t.Fatalf("settings refresh postponed inactivity: %q", reason)
+	}
+	if !tracker.responseKnown {
+		t.Fatal("settings refresh discarded known response state")
+	}
+}
+
+func TestEvaluatorRecoversInactivityDeadlineAfterGap(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		status      int
+		messages    string
+		restarted   bool
+		readHistory bool
+		deleted     bool
+	}{
+		{name: "old human message after restart", status: 200, messages: `[{"timestamp":"2026-11-27T12:00:00Z","author":{"id":"opener"}}]`, restarted: true, deleted: true},
+		{name: "recent human message", status: 200, messages: `[{"timestamp":"2026-12-04T12:00:00Z","author":{"id":"staff"}}]`},
+		{name: "recent bot and webhook messages", status: 200, messages: `[{"timestamp":"2026-12-04T12:00:00Z","author":{"id":"bot","bot":true}},{"timestamp":"2026-12-03T12:00:00Z","author":{"id":"webhook"},"webhook_id":"1"}]`, deleted: true},
+		{name: "empty history with permission", status: 200, messages: `[]`, readHistory: true, deleted: true},
+		{name: "empty history without permission", status: 200, messages: `[]`},
+		{name: "history unavailable", status: 403, messages: `{"message":"Missing Access","code":50001}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			resetAutoCloseForTest(t)
+			queries = db.New(&closeDB{})
+			storageClient = storage.NewClientAt(t.TempDir())
+			now := time.Date(2026, time.December, 5, 12, 0, 0, 0, time.UTC)
+			originalNow := nowFn
+			nowFn = func() time.Time { return now }
+			t.Cleanup(func() { nowFn = originalNow })
+			session, _ := discordgo.New("Bot test")
+			if test.readHistory {
+				bot := &discordgo.User{ID: "bot"}
+				session.State.User = bot
+				err := session.State.GuildAdd(&discordgo.Guild{
+					ID:       "42",
+					Members:  []*discordgo.Member{{GuildID: "42", User: bot}},
+					Roles:    []*discordgo.Role{{ID: "42", Permissions: discordgo.PermissionReadMessageHistory | discordgo.PermissionViewChannel}},
+					Channels: []*discordgo.Channel{{ID: "ticket", GuildID: "42"}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var reads, deletes int
+			session.Client = &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/channels/ticket/messages") {
+					reads++
+					return response(test.status, test.messages), nil
+				}
+				if r.Method == http.MethodDelete {
+					deletes++
+				}
+				return response(200, `{}`), nil
+			})}
+			opened := now.Add(-10 * 24 * time.Hour)
+			autoClose.session = session
+			autoClose.hydrated = true
+			autoClose.ready = true
+			autoClose.configs[42] = autoCloseSettings{active: true, inactivity: 7 * 24 * time.Hour}
+			if test.restarted {
+				hydrateTicket(session, 42, db.ActiveTicketRow{UserID: "opener", ChannelID: "ticket", CreatedAt: opened.Unix()}, false, now, true)
+			} else {
+				TrackNewTicket(42, "opener", "ticket", opened, false)
+				HandleGatewayDisconnect(session, nil)
+				HandleGatewayResumed(session, nil)
+			}
+			evaluateAutoClose()
+			if reads != 1 || (deletes > 0) != test.deleted {
+				t.Fatalf("history reads = %d, deletes = %d, want deleted = %t", reads, deletes, test.deleted)
+			}
+		})
+	}
+}
+
 func TestNoResponseRequiresKnownHistory(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	cfg := autoCloseSettings{active: true, noResponse: time.Hour}
@@ -370,7 +456,7 @@ func TestSpoolMetadataScanTracksResponseWithoutMessageCache(t *testing.T) {
 	if !meta.exists || !meta.responded {
 		t.Fatalf("metadata scan lost response evidence: %+v", meta)
 	}
-	if !meta.lastActivity.Equal(now.Add(time.Minute)) {
+	if !meta.lastActivity.Equal(now) {
 		t.Fatalf("last activity = %s", meta.lastActivity)
 	}
 	if meta.gap {
